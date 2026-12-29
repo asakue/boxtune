@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
-use crate::optimizer::OptimizeProfile;
+use boxtune::optimizer::OptimizeProfile;
 
 #[derive(Debug, Parser)]
 #[command(

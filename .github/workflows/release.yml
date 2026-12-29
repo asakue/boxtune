@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
+        description: "Release tag (e.g. v0.2.0)"
         required: true
 
 permissions:
@@ -17,98 +17,122 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build:
-    name: Build (${{ matrix.artifact }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            artifact: linux-x86_64
-            ext: ""
-            archive: tar.gz
-          - os: ubuntu-latest
-            target: aarch64-unknown-linux-gnu
-            artifact: linux-aarch64
-            ext: ""
-            archive: tar.gz
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            artifact: windows-x86_64
-            ext: ".exe"
-            archive: zip
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            artifact: macos-x86_64
-            ext: ""
-            archive: tar.gz
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            artifact: macos-aarch64
-            ext: ""
-            archive: tar.gz
-
+  build-linux-x86_64:
+    name: Build (linux-x86_64)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install ARM64 cross-linker on Linux
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu
-
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
-
-      - name: Build release binary
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-        run: cargo build --release --locked --target ${{ matrix.target }}
-
+          key: linux-x86_64
+      - name: Build CLI and GUI
+        run: |
+          cargo build --release --locked --bin boxtune
+          cargo build --release --locked --bin boxtune-gui --features gui
       - name: Package tar.gz
-        if: matrix.archive == 'tar.gz'
-        shell: bash
         run: |
           TAG="${GITHUB_REF_NAME}"
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ github.event.inputs.tag }}"
-          fi
-          STAGE="boxtune-${TAG}-${{ matrix.artifact }}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then TAG="${{ github.event.inputs.tag }}"; fi
+          STAGE="boxtune-${TAG}-linux-x86_64"
           mkdir -p "dist/${STAGE}"
-          cp "target/${{ matrix.target }}/release/boxtune${{ matrix.ext }}" "dist/${STAGE}/"
-          cp README.md LICENSE "dist/${STAGE}/"
+          cp target/release/boxtune target/release/boxtune-gui README.md LICENSE "dist/${STAGE}/"
           tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-x86_64
+          path: dist/boxtune-*.tar.gz
 
+  build-linux-aarch64:
+    name: Build (linux-aarch64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-aarch64
+      - name: Build CLI and GUI
+        run: |
+          cargo build --release --locked --bin boxtune
+          cargo build --release --locked --bin boxtune-gui --features gui
+      - name: Package tar.gz
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then TAG="${{ github.event.inputs.tag }}"; fi
+          STAGE="boxtune-${TAG}-linux-aarch64"
+          mkdir -p "dist/${STAGE}"
+          cp target/release/boxtune target/release/boxtune-gui README.md LICENSE "dist/${STAGE}/"
+          tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-aarch64
+          path: dist/boxtune-*.tar.gz
+
+  build-windows-x86_64:
+    name: Build (windows-x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x86_64
+      - name: Build CLI and GUI
+        run: |
+          cargo build --release --locked --bin boxtune
+          cargo build --release --locked --bin boxtune-gui --features gui
       - name: Package zip
-        if: matrix.archive == 'zip'
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}"
-          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            $tag = "${{ github.event.inputs.tag }}"
-          }
-          $stage = "boxtune-$tag-${{ matrix.artifact }}"
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") { $tag = "${{ github.event.inputs.tag }}" }
+          $stage = "boxtune-$tag-windows-x86_64"
           New-Item -ItemType Directory -Force -Path "dist/$stage" | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/boxtune${{ matrix.ext }}" "dist/$stage/"
-          Copy-Item "README.md", "LICENSE" "dist/$stage/"
+          Copy-Item "target/release/boxtune.exe", "target/release/boxtune-gui.exe", "README.md", "LICENSE" "dist/$stage/"
           Compress-Archive -Path "dist/$stage/*" -DestinationPath "dist/$stage.zip" -Force
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: dist-${{ matrix.artifact }}
-          path: dist/boxtune-*.${{ matrix.archive }}
+          name: dist-windows-x86_64
+          path: dist/boxtune-*.zip
+
+  build-macos:
+    name: Build (macos-aarch64 + macos-x86_64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-universal
+      - name: Build CLI and GUI (aarch64 + x86_64)
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin --bin boxtune
+          cargo build --release --locked --target aarch64-apple-darwin --bin boxtune-gui --features gui
+          cargo build --release --locked --target x86_64-apple-darwin --bin boxtune
+          cargo build --release --locked --target x86_64-apple-darwin --bin boxtune-gui --features gui
+      - name: Package tar.gz archives
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then TAG="${{ github.event.inputs.tag }}"; fi
+          for pair in "aarch64-apple-darwin:macos-aarch64" "x86_64-apple-darwin:macos-x86_64"; do
+            TARGET="${pair%%:*}"
+            ARTIFACT="${pair##*:}"
+            STAGE="boxtune-${TAG}-${ARTIFACT}"
+            mkdir -p "dist/${STAGE}"
+            cp "target/${TARGET}/release/boxtune" "target/${TARGET}/release/boxtune-gui" README.md LICENSE "dist/${STAGE}/"
+            tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos
+          path: dist/boxtune-*.tar.gz
 
   publish:
     name: Publish GitHub Release
-    needs: build
+    needs: [build-linux-x86_64, build-linux-aarch64, build-windows-x86_64, build-macos]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

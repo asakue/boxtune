@@ -1,24 +1,21 @@
-mod adb;
 mod cli;
-mod diagnostics;
-mod models;
-mod optimizer;
 mod tui;
 
 use anyhow::Result;
 use clap::Parser;
 
-use crate::adb::AdbClient;
-use crate::cli::{Cli, Commands};
-use crate::diagnostics::{
+use boxtune::adb::AdbClient;
+use boxtune::diagnostics::{
     collect_device_snapshot, collect_enabled_bloat, collect_gfx_benchmark, run_diagnostics,
     SAFE_TV_BLOAT_PACKAGES,
 };
-use crate::models::ActionResult;
-use crate::optimizer::{
+use boxtune::models::{ActionResult, DiagnosticReport};
+use boxtune::optimizer::{
     apply_safe_debloat, clean_caches, compile_package, execute_plan, prioritize_package,
     restore_all_defaults, restore_safe_debloat, OptimizePlan, OptimizeProfile,
 };
+
+use crate::cli::{Cli, Commands};
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -180,7 +177,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn print_diagnostic_report(report: &models::DiagnosticReport) {
+fn print_diagnostic_report(report: &DiagnosticReport) {
     let d = &report.device;
     println!("=== Device ===");
     println!(

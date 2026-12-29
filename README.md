@@ -1,8 +1,15 @@
 # boxtune
 
-CLI and terminal UI utility written in Rust for diagnosing, cleaning, AOT-compiling, and tuning Android TV boxes over ADB (USB or Wi-Fi).
+CLI, terminal UI, and native desktop GUI utility written in Rust for diagnosing, cleaning, AOT-compiling, and tuning Android TV boxes over ADB (USB or Wi-Fi).
 
 Designed for low-RAM budget Android TV hardware (1-2 GB RAM, eMMC flash, Allwinner / Amlogic / Rockchip SoCs) where modern streaming applications suffer from UI frame drops, JIT compilation stalls, slow eMMC fsync latency, and background memory pressure.
+
+## Binaries Included
+
+Every release archive ships two standalone native binaries sharing the same core engine:
+
+- `boxtune` -- CLI and interactive terminal UI (`ratatui`), ~1 MB stripped binary.
+- `boxtune-gui` -- Native desktop graphical interface (`eframe`/`egui`) with device picker, Wi-Fi connect, bottleneck inspector, optimization checklist, app AOT/cache manager, frame benchmark view, and action log.
 
 ## Capabilities
 
@@ -19,7 +26,7 @@ Works on both non-rooted and rooted Android TV boxes. Root-only optimizations ar
 - Doze whitelisting and active standby bucket prioritization for target streaming apps.
 - Reversible TV debloat (`pm disable-user --user 0`) for non-TV system providers (calendar, contacts, print spooler, screensaver dreams, wallpaper services).
 - Frame rendering benchmark (`dumpsys gfxinfo` p50/p90/p95/p99 percentiles, jank percentage, slow UI/draw counters, PSS memory, and active View count).
-- Full rollback (`boxtune restore`) to revert system settings, background policies, and disabled packages.
+- Full rollback (`boxtune restore` or Restore Defaults in GUI/TUI) to revert system settings, background policies, and disabled packages.
 
 ### Root ADB / Magisk (unlocked automatically when `uid=0` or `su` is available)
 
@@ -31,21 +38,21 @@ Works on both non-rooted and rooted Android TV boxes. Root-only optimizations ar
 ## Prerequisites
 
 - An Android TV / Google TV / AOSP TV box with **USB Debugging** or **Network/Wireless Debugging** enabled in Developer Options.
-- `adb` (Android SDK Platform-Tools) in `PATH`, next to the `boxtune` binary, or specified via `--adb-path`.
+- `adb` (Android SDK Platform-Tools) in `PATH`, in a `platform-tools/` folder next to the binary, or passed via `--adb-path`.
 
 ## Installation
 
 ### Prebuilt binaries
 
-Download the archive for your operating system from the [Releases](https://github.com/asakue/boxtune/releases) page:
+Download the archive for your operating system from the [Releases](https://github.com/asakue/boxtune/releases) page. Each archive contains both `boxtune` and `boxtune-gui`:
 
 - Linux x86_64 (`boxtune-*-linux-x86_64.tar.gz`)
 - Linux ARM64 (`boxtune-*-linux-aarch64.tar.gz`)
 - Windows x86_64 (`boxtune-*-windows-x86_64.zip`)
-- macOS Intel (`boxtune-*-macos-x86_64.tar.gz`)
 - macOS Apple Silicon (`boxtune-*-macos-aarch64.tar.gz`)
+- macOS Intel (`boxtune-*-macos-x86_64.tar.gz`)
 
-Verify integrity against `SHA256SUMS.txt` and place the binary in your `PATH`.
+Verify integrity against `SHA256SUMS.txt`.
 
 ### Build from source
 
@@ -54,12 +61,31 @@ Requires Rust 1.75 or newer:
 ```bash
 git clone https://github.com/asakue/boxtune.git
 cd boxtune
-cargo build --release
+
+# CLI / TUI only
+cargo build --release --bin boxtune
+
+# Desktop GUI
+cargo build --release --bin boxtune-gui --features gui
 ```
 
-The compiled binary is written to `target/release/boxtune` (`target\release\boxtune.exe` on Windows).
+Compiled binaries are placed in `target/release/` (`boxtune` / `boxtune-gui`, with `.exe` on Windows).
 
 ## Quick Start
+
+### Desktop GUI
+
+Launch `boxtune-gui` (double-click `boxtune-gui.exe` on Windows or run `./boxtune-gui` on Linux/macOS):
+
+```bash
+./boxtune-gui
+# or specify a custom adb binary:
+./boxtune-gui --adb-path /path/to/adb
+```
+
+Select a USB device from the top bar or enter a Wi-Fi IP (`192.168.0.42`) and click **Connect**. All ADB operations run on a background worker thread so the window stays responsive during AOT compilation.
+
+### Interactive TUI and CLI
 
 Connect your TV box via USB, or connect over Wi-Fi:
 
@@ -152,7 +178,7 @@ Global options:
 - `boxtune` never runs `pm clear` and never deletes `shared_prefs` or `databases`. Logins, profiles, and app settings remain intact.
 - Debloat uses `pm disable-user --user 0` instead of uninstalling system partitions. Every package disabled by `boxtune` can be re-enabled with `boxtune debloat --restore` or `boxtune restore`.
 - Kernel sysfs changes (`scheduler`, `cpufreq`, `vm.*`) are volatile until `--persist` is explicitly requested. Removing `/data/adb/service.d/99_boxtune.sh` (done automatically by `boxtune restore`) and rebooting restores stock kernel defaults.
-- Every mutating CLI command accepts `--dry-run` to inspect planned actions before execution.
+- Every mutating CLI command and the Optimize tab in `boxtune-gui` support dry-run preview before execution.
 
 ## License
 

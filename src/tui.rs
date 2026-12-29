@@ -16,10 +16,10 @@ use ratatui::widgets::{
 };
 use ratatui::{Frame, Terminal};
 
-use crate::adb::AdbClient;
-use crate::diagnostics::{collect_installed_apps, collect_top_processes, run_diagnostics};
-use crate::models::{ActionResult, AppInfo, DiagnosticReport, Severity};
-use crate::optimizer::{
+use boxtune::adb::AdbClient;
+use boxtune::diagnostics::{collect_installed_apps, collect_top_processes, run_diagnostics};
+use boxtune::models::{ActionResult, AppInfo, DiagnosticReport, Severity};
+use boxtune::optimizer::{
     clean_caches, compile_package, execute_plan, prioritize_package, restore_all_defaults,
     set_background_restriction, OptimizePlan,
 };
@@ -189,7 +189,7 @@ impl AppState {
     }
 
     fn refresh_monitor_light(&mut self) {
-        if let Ok(snap) = crate::diagnostics::collect_device_snapshot(&self.adb) {
+        if let Ok(snap) = boxtune::diagnostics::collect_device_snapshot(&self.adb) {
             self.report.device = snap;
             self.report.top_processes = collect_top_processes(&self.adb, 12);
             self.last_refresh = Instant::now();
