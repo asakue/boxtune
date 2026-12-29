@@ -106,7 +106,7 @@ pub fn execute_plan(
     if plan.restrict_background_apps {
         results.push(restrict_third_party_background(
             adb,
-            root,
+            device,
             &plan.aot_compile_packages,
             plan.dry_run,
         ));
@@ -407,10 +407,170 @@ pub fn prioritize_package(adb: &AdbClient, pkg: &str, dry_run: bool) -> ActionRe
             ok: true,
             skipped: false,
             dry_run: false,
-            detail: "Whitelisted from Doze and set standby bucket to active".to_string(),
+            detail: "Whitelisted from Doze, set standby bucket active, allowed background ops"
+                .to_string(),
         },
         Err(e) => ActionResult {
             step: format!("Prioritize ({pkg})"),
+            ok: false,
+            skipped: false,
+            dry_run: false,
+            detail: e.to_string(),
+        },
+    }
+}
+
+pub fn force_stop_package(adb: &AdbClient, pkg: &str, dry_run: bool) -> ActionResult {
+    if !is_valid_package_name(pkg) {
+        return ActionResult {
+            step: format!("Force-stop ({pkg})"),
+            ok: false,
+            skipped: false,
+            dry_run,
+            detail: "Invalid package name".to_string(),
+        };
+    }
+    if dry_run {
+        return ActionResult {
+            step: format!("Force-stop ({pkg})"),
+            ok: true,
+            skipped: false,
+            dry_run: true,
+            detail: format!("Would run: am force-stop {pkg}"),
+        };
+    }
+    match adb.shell(&format!("am force-stop {pkg}")) {
+        Ok(_) => ActionResult {
+            step: format!("Force-stop ({pkg})"),
+            ok: true,
+            skipped: false,
+            dry_run: false,
+            detail: "Process stopped".to_string(),
+        },
+        Err(e) => ActionResult {
+            step: format!("Force-stop ({pkg})"),
+            ok: false,
+            skipped: false,
+            dry_run: false,
+            detail: e.to_string(),
+        },
+    }
+}
+
+pub fn launch_package(adb: &AdbClient, pkg: &str, dry_run: bool) -> ActionResult {
+    if !is_valid_package_name(pkg) {
+        return ActionResult {
+            step: format!("Launch ({pkg})"),
+            ok: false,
+            skipped: false,
+            dry_run,
+            detail: "Invalid package name".to_string(),
+        };
+    }
+    let script = format!(
+        "ACT=$(cmd package resolve-activity --brief -c android.intent.category.LEANBACK_LAUNCHER {pkg} 2>/dev/null | tail -n 1); \
+         if echo \"$ACT\" | grep -q '/'; then am start -n \"$ACT\"; \
+         else ACT=$(cmd package resolve-activity --brief -c android.intent.category.LAUNCHER {pkg} 2>/dev/null | tail -n 1); \
+           if echo \"$ACT\" | grep -q '/'; then am start -n \"$ACT\"; \
+           else monkey -p {pkg} 1; fi; \
+         fi"
+    );
+    if dry_run {
+        return ActionResult {
+            step: format!("Launch ({pkg})"),
+            ok: true,
+            skipped: false,
+            dry_run: true,
+            detail: format!("Would launch {pkg}"),
+        };
+    }
+    match adb.shell(&script) {
+        Ok(_) => ActionResult {
+            step: format!("Launch ({pkg})"),
+            ok: true,
+            skipped: false,
+            dry_run: false,
+            detail: format!("Started {pkg} on TV display"),
+        },
+        Err(e) => ActionResult {
+            step: format!("Launch ({pkg})"),
+            ok: false,
+            skipped: false,
+            dry_run: false,
+            detail: e.to_string(),
+        },
+    }
+}
+
+pub fn reset_gfxinfo(adb: &AdbClient, pkg: &str) -> ActionResult {
+    if !is_valid_package_name(pkg) {
+        return ActionResult {
+            step: format!("Reset gfxinfo ({pkg})"),
+            ok: false,
+            skipped: false,
+            dry_run: false,
+            detail: "Invalid package name".to_string(),
+        };
+    }
+    match adb.shell(&format!("dumpsys gfxinfo {pkg} reset")) {
+        Ok(_) => ActionResult {
+            step: format!("Reset gfxinfo ({pkg})"),
+            ok: true,
+            skipped: false,
+            dry_run: false,
+            detail: "Cleared frame counters; scroll or play video then run benchmark again"
+                .to_string(),
+        },
+        Err(e) => ActionResult {
+            step: format!("Reset gfxinfo ({pkg})"),
+            ok: false,
+            skipped: false,
+            dry_run: false,
+            detail: e.to_string(),
+        },
+    }
+}
+
+pub fn set_package_enabled(
+    adb: &AdbClient,
+    pkg: &str,
+    enable: bool,
+    dry_run: bool,
+) -> ActionResult {
+    if !is_valid_package_name(pkg) {
+        return ActionResult {
+            step: format!("Package state ({pkg})"),
+            ok: false,
+            skipped: false,
+            dry_run,
+            detail: "Invalid package name".to_string(),
+        };
+    }
+    let cmd = if enable {
+        format!("pm enable {pkg}")
+    } else {
+        format!("pm disable-user --user 0 {pkg}")
+    };
+    let verb = if enable { "Enable" } else { "Disable" };
+    if dry_run {
+        return ActionResult {
+            step: format!("{verb} ({pkg})"),
+            ok: true,
+            skipped: false,
+            dry_run: true,
+            detail: format!("Would run: {cmd}"),
+        };
+    }
+    match adb.shell(&cmd) {
+        Ok(out) => ActionResult {
+            step: format!("{verb} ({pkg})"),
+            ok: true,
+            skipped: false,
+            dry_run: false,
+            detail: out.trim().to_string(),
+        },
+        Err(e) => ActionResult {
+            step: format!("{verb} ({pkg})"),
             ok: false,
             skipped: false,
             dry_run: false,
@@ -468,17 +628,19 @@ pub fn set_background_restriction(
 
 pub fn restrict_third_party_background(
     adb: &AdbClient,
-    root: RootAccess,
+    device: &DeviceSnapshot,
     exempt_packages: &[String],
     dry_run: bool,
 ) -> ActionResult {
-    let apps = collect_installed_apps(adb, root, false);
+    let apps = collect_installed_apps(adb, device.root, device.active_launcher.as_deref(), false);
     let targets: Vec<String> = apps
         .into_iter()
+        .filter(|a| !a.doze_whitelisted)
         .map(|a| a.package)
         .filter(|p| {
             p != "com.google.android.webview"
-                && p != "com.google.android.tvlauncher"
+                && device.active_launcher.as_deref() != Some(p.as_str())
+                && device.active_ime.as_deref() != Some(p.as_str())
                 && !p.contains("magisk")
                 && !p.contains("keyboard")
                 && !p.contains("netspeed")
@@ -782,7 +944,9 @@ pub fn tune_vm_zram(adb: &AdbClient, device: &DeviceSnapshot, dry_run: bool) -> 
             ok: true,
             skipped: false,
             dry_run: true,
-            detail: format!("Would set swappiness={swappiness}, vfs_cache_pressure=60, dirty_ratio=10, page-cluster=0"),
+            detail: format!(
+                "Would set swappiness={swappiness}, vfs_cache_pressure=60, dirty_ratio=10, page-cluster=0"
+            ),
         };
     }
 
@@ -832,7 +996,9 @@ pub fn install_magisk_persistence(
             ok: true,
             skipped: false,
             dry_run: true,
-            detail: format!("Would install {MAGISK_SCRIPT_PATH} (scheduler={preferred}, swappiness={swappiness})"),
+            detail: format!(
+                "Would install {MAGISK_SCRIPT_PATH} (scheduler={preferred}, swappiness={swappiness})"
+            ),
         };
     }
 
@@ -885,7 +1051,6 @@ pub fn restore_all_defaults(
     results.push(set_cached_process_limit(adb, None, dry_run));
     results.push(restore_safe_debloat(adb, dry_run));
 
-    // Restore background appops for 3rd party apps
     let third_party = adb.shell_lenient("pm list packages -3");
     let pkgs: Vec<&str> = third_party
         .lines()

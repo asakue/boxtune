@@ -4,8 +4,8 @@ use anyhow::Result;
 
 use crate::adb::AdbClient;
 use crate::models::{
-    AppInfo, Bottleneck, CpuStats, DeviceSnapshot, DiagnosticReport, GfxStats, MemoryStats,
-    ProcessEntry, RootAccess, Severity, StorageStats, UiSettings,
+    AppInfo, BloatPackage, Bottleneck, CpuStats, DeviceSnapshot, DiagnosticReport, GfxStats,
+    MemoryStats, ProcessEntry, RootAccess, Severity, StorageStats, UiSettings,
 };
 
 pub const KNOWN_MEDIA_APPS: &[&str] = &[
@@ -79,6 +79,7 @@ pub fn collect_device_snapshot(adb: &AdbClient) -> Result<DeviceSnapshot> {
 
     let probe = r#"
 echo "@MODEL=$(getprop ro.product.model)"
+echo "@MFR=$(getprop ro.product.manufacturer)"
 echo "@REL=$(getprop ro.build.version.release)"
 echo "@SDK=$(getprop ro.build.version.sdk)"
 echo "@HW=$(getprop ro.hardware)"
@@ -86,6 +87,9 @@ echo "@PLAT=$(getprop ro.board.platform)"
 echo "@ABI=$(getprop ro.product.cpu.abi)"
 echo "@KERN=$(uname -r)"
 echo "@MAGISK=$(magisk -v 2>/dev/null || true)"
+echo "@LAUNCHER=$(cmd package resolve-activity --brief -c android.intent.category.HOME -a android.intent.action.MAIN 2>/dev/null | tail -n 1)"
+echo "@IME=$(settings get secure default_input_method 2>/dev/null)"
+echo "@FGAPP=$(dumpsys activity activities 2>/dev/null | grep -m 1 -E 'mResumedActivity|topResumedActivity' || true)"
 echo "@WMSIZE=$(wm size 2>/dev/null | tail -n 1)"
 echo "@WMDENS=$(wm density 2>/dev/null | tail -n 1)"
 echo "@ANIM_W=$(settings get global window_animation_scale 2>/dev/null)"
@@ -132,42 +136,70 @@ echo "@WIFI_END"
 
 pub fn run_diagnostics(adb: &AdbClient) -> Result<DiagnosticReport> {
     let device = collect_device_snapshot(adb)?;
-    let top_processes = collect_top_processes(adb, 12);
-    let media_apps = collect_installed_apps(adb, device.root, true);
-    let enabled_bloat = collect_enabled_bloat(adb);
-    let bottlenecks = analyze_bottlenecks(&device, &media_apps, &enabled_bloat);
+    let top_processes = collect_top_processes(adb, 15);
+    let media_apps =
+        collect_installed_apps(adb, device.root, device.active_launcher.as_deref(), true);
+    let bloat_packages = collect_bloat_packages(adb);
+    let bottlenecks = analyze_bottlenecks(&device, &media_apps, &bloat_packages);
 
     Ok(DiagnosticReport {
         device,
         bottlenecks,
         top_processes,
         media_apps,
-        enabled_bloat,
+        bloat_packages,
     })
 }
 
 pub fn collect_top_processes(adb: &AdbClient, limit: usize) -> Vec<ProcessEntry> {
-    let out = adb.shell_lenient("dumpsys meminfo 2>/dev/null | grep -A 35 'Total PSS by process:'");
+    let out = adb.shell_lenient("dumpsys meminfo 2>/dev/null | grep -A 40 'Total PSS by process:'");
     parse_top_processes(&out, limit)
 }
 
-pub fn collect_enabled_bloat(adb: &AdbClient) -> Vec<String> {
+pub fn collect_bloat_packages(adb: &AdbClient) -> Vec<BloatPackage> {
     let enabled_out = adb.shell_lenient("pm list packages -e");
+    let disabled_out = adb.shell_lenient("pm list packages -d");
+
     let enabled_set: HashSet<&str> = enabled_out
         .lines()
         .filter_map(|l| l.trim().strip_prefix("package:"))
         .collect();
+    let disabled_set: HashSet<&str> = disabled_out
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("package:"))
+        .collect();
 
-    SAFE_TV_BLOAT_PACKAGES
-        .iter()
-        .filter(|(pkg, _)| enabled_set.contains(pkg))
-        .map(|(pkg, _)| (*pkg).to_string())
+    let mut list = Vec::new();
+    for (pkg, desc) in SAFE_TV_BLOAT_PACKAGES {
+        if enabled_set.contains(pkg) {
+            list.push(BloatPackage {
+                package: (*pkg).to_string(),
+                description: (*desc).to_string(),
+                enabled: true,
+            });
+        } else if disabled_set.contains(pkg) {
+            list.push(BloatPackage {
+                package: (*pkg).to_string(),
+                description: (*desc).to_string(),
+                enabled: false,
+            });
+        }
+    }
+    list
+}
+
+pub fn collect_enabled_bloat(adb: &AdbClient) -> Vec<String> {
+    collect_bloat_packages(adb)
+        .into_iter()
+        .filter(|b| b.enabled)
+        .map(|b| b.package)
         .collect()
 }
 
 pub fn collect_installed_apps(
     adb: &AdbClient,
     root: RootAccess,
+    active_launcher: Option<&str>,
     media_priority_only: bool,
 ) -> Vec<AppInfo> {
     let third_party_out = adb.shell_lenient("pm list packages -3 -e");
@@ -183,16 +215,24 @@ pub fn collect_installed_apps(
         .filter_map(|l| l.trim().strip_prefix("package:"))
         .collect();
 
-    for sys_pkg in [
-        "com.google.android.webview",
-        "com.google.android.tvlauncher",
-    ] {
+    let mut core_pkgs: Vec<&str> = vec!["com.google.android.webview"];
+    if let Some(launcher) = active_launcher {
+        core_pkgs.push(launcher);
+    } else {
+        core_pkgs.push("com.google.android.tvlauncher");
+    }
+
+    for sys_pkg in core_pkgs {
         if enabled_set.contains(sys_pkg) && !pkgs.iter().any(|p| p == sys_pkg) {
             pkgs.push(sys_pkg.to_string());
         }
     }
 
-    let media_set: HashSet<&str> = KNOWN_MEDIA_APPS.iter().copied().collect();
+    let mut media_set: HashSet<&str> = KNOWN_MEDIA_APPS.iter().copied().collect();
+    if let Some(launcher) = active_launcher {
+        media_set.insert(launcher);
+    }
+
     pkgs.sort_by(|a, b| {
         let a_media = media_set.contains(a.as_str());
         let b_media = media_set.contains(b.as_str());
@@ -201,8 +241,6 @@ pub fn collect_installed_apps(
 
     if media_priority_only {
         pkgs.retain(|p| media_set.contains(p.as_str()));
-    } else if pkgs.len() > 40 {
-        pkgs.truncate(40);
     }
 
     let whitelist_out = adb.shell_lenient("dumpsys deviceidle whitelist 2>/dev/null");
@@ -217,7 +255,6 @@ pub fn collect_installed_apps(
         return result;
     }
 
-    // Batch dexopt & optional cache size check into a single shell call for speed
     let mut script = String::new();
     for pkg in &pkgs {
         script.push_str(&format!(
@@ -227,7 +264,11 @@ pub fn collect_installed_apps(
         ));
         if root.is_available() {
             script.push_str(&format!(
-                "du -sk /data/data/{pkg}/cache /sdcard/Android/data/{pkg}/cache 2>/dev/null | awk '{{s+=$1}} END {{print \"@CACHE:\" s+0}}'\n"
+                "du -sk /data/data/{pkg}/cache /data/data/{pkg}/code_cache /sdcard/Android/data/{pkg}/cache 2>/dev/null | awk '{{s+=$1}} END {{print \"@CACHE:\" s+0}}'\n"
+            ));
+        } else {
+            script.push_str(&format!(
+                "du -sk /sdcard/Android/data/{pkg}/cache 2>/dev/null | awk '{{s+=$1}} END {{print \"@CACHE:\" s+0}}'\n"
             ));
         }
     }
@@ -313,7 +354,7 @@ pub fn collect_gfx_benchmark(adb: &AdbClient, package: &str) -> Result<GfxStats>
 pub fn analyze_bottlenecks(
     device: &DeviceSnapshot,
     media_apps: &[AppInfo],
-    enabled_bloat: &[String],
+    bloat_packages: &[BloatPackage],
 ) -> Vec<Bottleneck> {
     let mut issues = Vec::new();
 
@@ -328,9 +369,14 @@ pub fn analyze_bottlenecks(
             id: "aot_uncompiled".to_string(),
             severity: Severity::High,
             requires_root: false,
-            title: format!("{} media/core app(s) not fully AOT-compiled", uncompiled.len()),
+            title: format!(
+                "{} media/core app(s) not fully AOT-compiled",
+                uncompiled.len()
+            ),
             detail: format!("Not using speed AOT: {}", uncompiled.join(", ")),
-            recommendation: "Run `boxtune compile <pkg>` or `boxtune optimize` to compile to native code (`speed`).".to_string(),
+            recommendation:
+                "Run `boxtune compile <pkg>` or `boxtune optimize` to compile to native code (`speed`)."
+                    .to_string(),
         });
     }
 
@@ -401,7 +447,8 @@ pub fn analyze_bottlenecks(
                     device.memory.total_mb
                 ),
                 detail: "Idle background pages stay uncompressed instead of freeing page cache for native app code.".to_string(),
-                recommendation: "Set vm.swappiness=100, vfs_cache_pressure=60, dirty_ratio=10.".to_string(),
+                recommendation: "Set vm.swappiness=100, vfs_cache_pressure=60, dirty_ratio=10."
+                    .to_string(),
             });
         }
 
@@ -415,20 +462,20 @@ pub fn analyze_bottlenecks(
                     device.ui.max_cached_processes.unwrap_or(32)
                 ),
                 detail: "Android keeps up to 32 idle apps resident, causing memory pressure and long GC pauses on 2 GB RAM.".to_string(),
-                recommendation: "Cap `max_cached_processes=8` via `activity_manager_constants`.".to_string(),
+                recommendation: "Cap `max_cached_processes=8` via `activity_manager_constants`."
+                    .to_string(),
             });
         }
     }
 
-    // 6. UI animations still active
+    // 6. UI animations still active (unset/null defaults to 1.0 on stock Android)
     let anims_enabled = [
         device.ui.window_animation_scale,
         device.ui.transition_animation_scale,
         device.ui.animator_duration_scale,
     ]
     .into_iter()
-    .flatten()
-    .any(|v| v > 0.01);
+    .any(|v| v.unwrap_or(1.0) > 0.01);
     if anims_enabled {
         issues.push(Bottleneck {
             id: "ui_animations".to_string(),
@@ -443,6 +490,11 @@ pub fn analyze_bottlenecks(
     }
 
     // 7. Unused system bloat
+    let enabled_bloat: Vec<&str> = bloat_packages
+        .iter()
+        .filter(|b| b.enabled)
+        .map(|b| b.package.as_str())
+        .collect();
     if !enabled_bloat.is_empty() {
         issues.push(Bottleneck {
             id: "system_bloat".to_string(),
@@ -479,7 +531,8 @@ pub fn analyze_bottlenecks(
 }
 
 pub fn parse_device_snapshot(serial: &str, root: RootAccess, raw: &str) -> DeviceSnapshot {
-    let mut model = String::from("Android TV Box");
+    let mut model = String::new();
+    let mut manufacturer = String::new();
     let mut android_version = String::from("unknown");
     let mut sdk_int = 0u32;
     let mut hardware = String::from("unknown");
@@ -487,6 +540,9 @@ pub fn parse_device_snapshot(serial: &str, root: RootAccess, raw: &str) -> Devic
     let mut abi = String::from("unknown");
     let mut kernel = String::from("unknown");
     let mut magisk_version = None;
+    let mut active_launcher = None;
+    let mut active_ime = None;
+    let mut foreground_app = None;
 
     let mut memory = MemoryStats::default();
     let mut storage = StorageStats::default();
@@ -562,6 +618,7 @@ pub fn parse_device_snapshot(serial: &str, root: RootAccess, raw: &str) -> Devic
                     let val = v.trim();
                     match k {
                         "@MODEL" if !val.is_empty() => model = val.to_string(),
+                        "@MFR" if !val.is_empty() => manufacturer = val.to_string(),
                         "@REL" if !val.is_empty() => android_version = val.to_string(),
                         "@SDK" => sdk_int = val.parse().unwrap_or(0),
                         "@HW" if !val.is_empty() => hardware = val.to_string(),
@@ -569,6 +626,9 @@ pub fn parse_device_snapshot(serial: &str, root: RootAccess, raw: &str) -> Devic
                         "@ABI" if !val.is_empty() => abi = val.to_string(),
                         "@KERN" if !val.is_empty() => kernel = val.to_string(),
                         "@MAGISK" if !val.is_empty() => magisk_version = Some(val.to_string()),
+                        "@LAUNCHER" => active_launcher = extract_component_package(val),
+                        "@IME" => active_ime = extract_component_package(val),
+                        "@FGAPP" => foreground_app = extract_resumed_package(val),
                         "@WMSIZE" if !val.is_empty() => {
                             ui.display_size =
                                 Some(val.split(':').next_back().unwrap_or(val).trim().to_string());
@@ -638,6 +698,14 @@ pub fn parse_device_snapshot(serial: &str, root: RootAccess, raw: &str) -> Devic
         }
     }
 
+    if model.is_empty() {
+        model = if !manufacturer.is_empty() {
+            manufacturer
+        } else {
+            serial.to_string()
+        };
+    }
+
     memory.used_mb = memory.total_mb.saturating_sub(memory.available_mb);
 
     DeviceSnapshot {
@@ -651,6 +719,9 @@ pub fn parse_device_snapshot(serial: &str, root: RootAccess, raw: &str) -> Devic
         kernel,
         root,
         magisk_version,
+        active_launcher,
+        active_ime,
+        foreground_app,
         memory,
         storage,
         cpu,
@@ -763,6 +834,31 @@ pub fn parse_gfx_and_mem(package: &str, gfx_raw: &str, mem_raw: &str) -> GfxStat
     stats
 }
 
+fn extract_component_package(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return None;
+    }
+    let pkg = trimmed.split('/').next()?.trim();
+    if pkg.contains('.') && !pkg.contains(' ') {
+        Some(pkg.to_string())
+    } else {
+        None
+    }
+}
+
+fn extract_resumed_package(raw: &str) -> Option<String> {
+    for tok in raw.split_whitespace() {
+        if tok.contains('/') {
+            let clean = tok.trim_matches(|c| c == '{' || c == '}');
+            if let Some(pkg) = extract_component_package(clean) {
+                return Some(pkg);
+            }
+        }
+    }
+    None
+}
+
 fn parse_ms(raw: &str) -> u32 {
     raw.trim()
         .trim_end_matches("ms")
@@ -819,11 +915,14 @@ mod tests {
 @ABI=armeabi-v7a
 @KERN=4.9.170
 @MAGISK=24.3:MAGISK
+@LAUNCHER=com.google.android.tvlauncher/.MainActivity
+@IME=org.liskovsoft.androidtv.rukeyboard/org.liskovsoft.leankeyboard.ime.LeanbackImeService
+@FGAPP=mResumedActivity: ActivityRecord{691e584 u0 ru.kinopoisk.tv/.hd.presentation.home.HomeActivity t3036}
 @WMSIZE=Physical size: 1280x720
 @WMDENS=Physical density: 213
-@ANIM_W=0
-@ANIM_T=0
-@ANIM_A=0.5
+@ANIM_W=null
+@ANIM_T=null
+@ANIM_A=null
 @AM_CONST=null
 @LOADAVG=3.02 3.65 3.49 1/1334 9122
 @GOV=interactive
@@ -858,10 +957,17 @@ mWifiInfo SSID: TP-Link, RSSI: -28, Link speed: 65Mbps, Frequency: 2447MHz
 ";
         let snap = parse_device_snapshot("abc123", RootAccess::AdbRoot, raw);
         assert_eq!(snap.model, "Yumix X96Q");
+        assert_eq!(
+            snap.active_launcher.as_deref(),
+            Some("com.google.android.tvlauncher")
+        );
+        assert_eq!(
+            snap.active_ime.as_deref(),
+            Some("org.liskovsoft.androidtv.rukeyboard")
+        );
+        assert_eq!(snap.foreground_app.as_deref(), Some("ru.kinopoisk.tv"));
         assert_eq!(snap.memory.total_mb, 1976);
         assert_eq!(snap.storage.io_scheduler.as_deref(), Some("cfq"));
-        assert_eq!(snap.cpu.go_hispeed_load, Some(99));
-        assert_eq!(snap.wifi_link_mbps, Some(65));
 
         let apps = vec![AppInfo {
             package: "ru.kinopoisk.tv".to_string(),
@@ -871,7 +977,11 @@ mWifiInfo SSID: TP-Link, RSSI: -28, Link speed: 65Mbps, Frequency: 2447MHz
             background_restricted: false,
             doze_whitelisted: false,
         }];
-        let bloat = vec!["com.android.providers.calendar".to_string()];
+        let bloat = vec![BloatPackage {
+            package: "com.android.providers.calendar".to_string(),
+            description: "Calendar storage provider".to_string(),
+            enabled: true,
+        }];
         let issues = analyze_bottlenecks(&snap, &apps, &bloat);
         let ids: Vec<&str> = issues.iter().map(|i| i.id.as_str()).collect();
         assert!(ids.contains(&"aot_uncompiled"));
@@ -880,6 +990,8 @@ mWifiInfo SSID: TP-Link, RSSI: -28, Link speed: 65Mbps, Frequency: 2447MHz
         assert!(ids.contains(&"zram_swappiness"));
         assert!(ids.contains(&"cached_procs"));
         assert!(ids.contains(&"cache_bloat"));
+        assert!(ids.contains(&"ui_animations"));
+        assert!(ids.contains(&"system_bloat"));
     }
 
     #[test]

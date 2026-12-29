@@ -1,6 +1,6 @@
 [package]
 name = "boxtune"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 authors = ["Daniil Gurzhiy <gurzijdaniil@gmail.com>"]
 description = "CLI, TUI, and desktop GUI tool for diagnosing, cleaning, AOT-compiling, and tuning Android TV boxes over ADB"

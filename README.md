@@ -134,12 +134,16 @@ Global options:
 | `boxtune` / `boxtune tui` | Launch interactive terminal UI |
 | `boxtune devices` | List connected USB and Wi-Fi ADB devices |
 | `boxtune connect <IP[:PORT]>` | Connect over Wi-Fi ADB (default port `5555`) |
+| `boxtune disconnect [IP[:PORT]]` | Disconnect Wi-Fi ADB session(s) |
+| `boxtune reboot` | Reboot the connected TV box |
 | `boxtune diagnose [--json]` | Run full hardware, memory, I/O, app, and bottleneck audit |
 | `boxtune optimize [--profile safe\|balanced\|aggressive] [--compile <PKG>...] [--persist] [--dry-run]` | Execute optimization profile |
 | `boxtune clean [--package <PKG>] [--dry-run]` | Clear caches safely without touching user data or logins |
 | `boxtune compile <PKG> [--mode speed\|speed-profile\|everything\|quicken] [--prioritize] [--dry-run]` | AOT-compile an app via ART `dexopt` |
+| `boxtune launch <PKG>` | Launch an app on the TV screen |
+| `boxtune stop <PKG>` | Force-stop an app |
 | `boxtune debloat [--apply \| --restore] [--dry-run]` | List, disable, or re-enable unused non-TV system packages |
-| `boxtune bench <PKG> [--json]` | Print `gfxinfo` frame percentiles and `meminfo` summary |
+| `boxtune bench <PKG> [--reset] [--json]` | Reset or print `gfxinfo` frame percentiles and `meminfo` summary |
 | `boxtune restore [--dry-run]` | Restore animations, cached process limit, appops, debloated packages, and remove Magisk script |
 
 ## Optimization Profiles
@@ -170,7 +174,8 @@ Global options:
 | `x` | Apps/AOT | Clear cache for selected app (preserves login) |
 | `b` | Apps/AOT | Toggle background restriction (`appops`) |
 | `w` | Apps/AOT | Whitelist app from Doze and set standby bucket `active` |
-| `k` | Apps/AOT | Force-stop selected app |
+| `l` | Apps/AOT | Launch selected app on the TV |
+| `f` | Apps/AOT | Force-stop selected app |
 | `Shift+R` | Log & Rollback | Restore all default settings |
 
 ## Safety and Rollback

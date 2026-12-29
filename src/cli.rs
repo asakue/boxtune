@@ -56,6 +56,15 @@ pub enum Commands {
         address: String,
     },
 
+    /// Disconnect Wi-Fi ADB device(s)
+    Disconnect {
+        /// Optional host:port (omit to disconnect all Wi-Fi ADB sessions)
+        address: Option<String>,
+    },
+
+    /// Reboot the connected TV box
+    Reboot,
+
     /// Inspect hardware, RAM/ZRAM, eMMC I/O, CPU governor, media apps, and bottlenecks
     Diagnose {
         /// Output full diagnostic report as JSON
@@ -102,13 +111,25 @@ pub enum Commands {
         #[arg(short, long, default_value = "speed")]
         mode: String,
 
-        /// Also whitelist from Doze and set standby bucket to active
+        /// Also whitelist from Doze, set active standby bucket, and allow background ops
         #[arg(long)]
         prioritize: bool,
 
         /// Preview without executing
         #[arg(long)]
         dry_run: bool,
+    },
+
+    /// Launch an installed app on the TV screen
+    Launch {
+        /// Android package name
+        package: String,
+    },
+
+    /// Force-stop an installed app
+    Stop {
+        /// Android package name
+        package: String,
     },
 
     /// Inspect, disable, or restore unused non-TV system packages
@@ -128,8 +149,12 @@ pub enum Commands {
 
     /// Measure gfxinfo frame percentiles (p50/p90/p95/p99) and memory usage for a package
     Bench {
-        /// Android package name (for example ru.kinopoisk.tv)
+        /// Android package name
         package: String,
+
+        /// Reset gfxinfo counters before or instead of reading
+        #[arg(long)]
+        reset: bool,
 
         /// Output benchmark metrics as JSON
         #[arg(long)]

@@ -17,11 +17,13 @@ use ratatui::widgets::{
 use ratatui::{Frame, Terminal};
 
 use boxtune::adb::AdbClient;
-use boxtune::diagnostics::{collect_installed_apps, collect_top_processes, run_diagnostics};
+use boxtune::diagnostics::{
+    collect_device_snapshot, collect_installed_apps, collect_top_processes, run_diagnostics,
+};
 use boxtune::models::{ActionResult, AppInfo, DiagnosticReport, Severity};
 use boxtune::optimizer::{
-    clean_caches, compile_package, execute_plan, prioritize_package, restore_all_defaults,
-    set_background_restriction, OptimizePlan,
+    clean_caches, compile_package, execute_plan, force_stop_package, launch_package,
+    prioritize_package, restore_all_defaults, set_background_restriction, OptimizePlan,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,7 +97,8 @@ impl AppState {
     fn new(adb: AdbClient) -> Result<Self> {
         let report = run_diagnostics(&adb)?;
         let root = report.device.root;
-        let all_apps = collect_installed_apps(&adb, root, false);
+        let all_apps =
+            collect_installed_apps(&adb, root, report.device.active_launcher.as_deref(), false);
         let has_root = root.is_available();
 
         let toggles = vec![
@@ -128,6 +131,12 @@ impl AppState {
                 label: "Restrict background execution for idle 3rd-party apps",
                 requires_root: false,
                 enabled: true,
+            },
+            OptToggle {
+                key: "aot_media",
+                label: "AOT-compile uncompiled media/core apps (speed mode)",
+                requires_root: false,
+                enabled: false,
             },
             OptToggle {
                 key: "io_sched",
@@ -174,7 +183,12 @@ impl AppState {
         match run_diagnostics(&self.adb) {
             Ok(report) => {
                 let root = report.device.root;
-                self.all_apps = collect_installed_apps(&self.adb, root, false);
+                self.all_apps = collect_installed_apps(
+                    &self.adb,
+                    root,
+                    report.device.active_launcher.as_deref(),
+                    false,
+                );
                 if self.app_cursor >= self.all_apps.len() && !self.all_apps.is_empty() {
                     self.app_cursor = self.all_apps.len() - 1;
                 }
@@ -189,9 +203,9 @@ impl AppState {
     }
 
     fn refresh_monitor_light(&mut self) {
-        if let Ok(snap) = boxtune::diagnostics::collect_device_snapshot(&self.adb) {
+        if let Ok(snap) = collect_device_snapshot(&self.adb) {
             self.report.device = snap;
-            self.report.top_processes = collect_top_processes(&self.adb, 12);
+            self.report.top_processes = collect_top_processes(&self.adb, 15);
             self.last_refresh = Instant::now();
         }
     }
@@ -215,13 +229,24 @@ impl AppState {
                 .map(|t| t.enabled)
                 .unwrap_or(false)
         };
+        let aot_packages = if is_on("aot_media") {
+            self.all_apps
+                .iter()
+                .filter(|a| {
+                    a.is_media_app && a.dexopt_status != "speed" && a.dexopt_status != "everything"
+                })
+                .map(|a| a.package.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
         let plan = OptimizePlan {
             disable_animations: is_on("animations"),
             cap_cached_processes: is_on("cached_procs"),
             clean_caches: is_on("clean_cache"),
             debloat_system: is_on("debloat"),
             restrict_background_apps: is_on("restrict_bg"),
-            aot_compile_packages: Vec::new(),
+            aot_compile_packages: aot_packages,
             tune_io_scheduler: is_on("io_sched"),
             tune_cpu_governor: is_on("cpu_gov"),
             tune_vm_zram: is_on("vm_zram"),
@@ -283,16 +308,14 @@ impl AppState {
                 self.logs.push(res);
                 self.refresh();
             }
-            'k' => {
-                let _ = self.adb.shell(&format!("am force-stop {pkg}"));
-                let res = ActionResult {
-                    step: format!("Force-stop ({pkg})"),
-                    ok: true,
-                    skipped: false,
-                    dry_run: false,
-                    detail: "Stopped process".to_string(),
-                };
-                self.status = format!("Stopped {pkg}");
+            'l' => {
+                let res = launch_package(&self.adb, &pkg, false);
+                self.status = format!("{}: {}", res.step, res.detail);
+                self.logs.push(res);
+            }
+            'f' => {
+                let res = force_stop_package(&self.adb, &pkg, false);
+                self.status = format!("{}: {}", res.step, res.detail);
                 self.logs.push(res);
             }
             _ => {}
@@ -360,7 +383,7 @@ fn event_loop(
                         terminal.draw(|f| draw_ui(f, state))?;
                         state.run_selected_optimizations();
                     }
-                    KeyCode::Up if state.tab == Tab::Apps => {
+                    KeyCode::Up | KeyCode::Char('k') if state.tab == Tab::Apps => {
                         state.app_cursor = state.app_cursor.saturating_sub(1);
                     }
                     KeyCode::Down | KeyCode::Char('j') if state.tab == Tab::Apps => {
@@ -368,7 +391,9 @@ fn event_loop(
                             state.app_cursor += 1;
                         }
                     }
-                    KeyCode::Char(c @ ('c' | 'x' | 'b' | 'w' | 'k')) if state.tab == Tab::Apps => {
+                    KeyCode::Char(c @ ('c' | 'x' | 'b' | 'w' | 'l' | 'f'))
+                        if state.tab == Tab::Apps =>
+                    {
                         if c == 'c' {
                             state.status =
                                 "AOT-compiling package (may take 1-4 minutes on budget SoCs)..."
@@ -529,6 +554,14 @@ fn draw_dashboard(f: &mut Frame, area: Rect, state: &AppState) {
         Line::from(format!("Serial:       {}", d.serial)),
         Line::from(format!("Kernel:       {}", d.kernel)),
         Line::from(format!(
+            "Foreground:   {}",
+            d.foreground_app.as_deref().unwrap_or("n/a")
+        )),
+        Line::from(format!(
+            "Launcher:     {}",
+            d.active_launcher.as_deref().unwrap_or("n/a")
+        )),
+        Line::from(format!(
             "Display:      {} @ {} dpi",
             d.ui.display_size.as_deref().unwrap_or("n/a"),
             d.ui.display_density.as_deref().unwrap_or("n/a")
@@ -550,7 +583,7 @@ fn draw_dashboard(f: &mut Frame, area: Rect, state: &AppState) {
             d.storage.data_used, d.storage.data_total, d.storage.data_use_pct
         )),
         Line::from(format!(
-            "Animations:   win={:?} trans={:?} anim={:?}",
+            "Animations:   win={} trans={} anim={}",
             d.ui.window_animation_scale.unwrap_or(1.0),
             d.ui.transition_animation_scale.unwrap_or(1.0),
             d.ui.animator_duration_scale.unwrap_or(1.0),
@@ -576,7 +609,6 @@ fn draw_dashboard(f: &mut Frame, area: Rect, state: &AppState) {
         .wrap(Wrap { trim: true });
     f.render_widget(info, left[2]);
 
-    // Right: detected bottlenecks
     let items: Vec<ListItem> = if state.report.bottlenecks.is_empty() {
         vec![ListItem::new(Line::from(Span::styled(
             "No major bottlenecks detected.",
@@ -710,20 +742,21 @@ fn draw_apps(f: &mut Frame, area: Rect, state: &AppState) {
         })
         .collect();
 
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Percentage(42),
-            Constraint::Percentage(18),
-            Constraint::Percentage(14),
-            Constraint::Percentage(13),
-            Constraint::Percentage(13),
-        ],
-    )
-    .header(header)
-    .block(Block::default().borders(Borders::ALL).title(
-        "Apps & ART AOT (c: compile speed, x: clear cache, b: toggle bg, w: prioritize, k: stop)",
-    ));
+    let table =
+        Table::new(
+            rows,
+            [
+                Constraint::Percentage(42),
+                Constraint::Percentage(18),
+                Constraint::Percentage(14),
+                Constraint::Percentage(13),
+                Constraint::Percentage(13),
+            ],
+        )
+        .header(header)
+        .block(Block::default().borders(Borders::ALL).title(
+            "Apps & ART AOT (c: compile, x: cache, b: bg, w: prioritize, l: launch, f: stop)",
+        ));
 
     f.render_widget(table, area);
 }
@@ -749,6 +782,12 @@ fn draw_monitor(f: &mut Frame, area: Rect, state: &AppState) {
         .collect();
 
     let load = state.report.device.cpu.load_avg.as_deref().unwrap_or("n/a");
+    let fg = state
+        .report
+        .device
+        .foreground_app
+        .as_deref()
+        .unwrap_or("n/a");
     let table = Table::new(
         rows,
         [
@@ -759,7 +798,7 @@ fn draw_monitor(f: &mut Frame, area: Rect, state: &AppState) {
     )
     .header(header)
     .block(Block::default().borders(Borders::ALL).title(format!(
-        "Live Top Processes by PSS (auto-refresh 3s | Load: {load})"
+        "Live Top Processes by PSS (auto-refresh 3s | Load: {load} | Active: {fg})"
     )));
 
     f.render_widget(table, area);

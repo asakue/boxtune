@@ -6,13 +6,13 @@ use clap::Parser;
 
 use boxtune::adb::AdbClient;
 use boxtune::diagnostics::{
-    collect_device_snapshot, collect_enabled_bloat, collect_gfx_benchmark, run_diagnostics,
-    SAFE_TV_BLOAT_PACKAGES,
+    collect_bloat_packages, collect_device_snapshot, collect_gfx_benchmark, run_diagnostics,
 };
 use boxtune::models::{ActionResult, DiagnosticReport};
 use boxtune::optimizer::{
-    apply_safe_debloat, clean_caches, compile_package, execute_plan, prioritize_package,
-    restore_all_defaults, restore_safe_debloat, OptimizePlan, OptimizeProfile,
+    apply_safe_debloat, clean_caches, compile_package, execute_plan, force_stop_package,
+    launch_package, prioritize_package, reset_gfxinfo, restore_all_defaults, restore_safe_debloat,
+    OptimizePlan, OptimizeProfile,
 };
 
 use crate::cli::{Cli, Commands};
@@ -48,6 +48,15 @@ fn main() -> Result<()> {
         }
         Some(Commands::Connect { address }) => {
             let msg = adb.connect(&address)?;
+            println!("{msg}");
+        }
+        Some(Commands::Disconnect { address }) => {
+            let msg = adb.disconnect(address.as_deref())?;
+            println!("{msg}");
+        }
+        Some(Commands::Reboot) => {
+            let bound = adb.resolve_default_device()?;
+            let msg = bound.reboot()?;
             println!("{msg}");
         }
         Some(Commands::Diagnose { json }) => {
@@ -105,6 +114,16 @@ fn main() -> Result<()> {
             }
             print_action_results(&results);
         }
+        Some(Commands::Launch { package }) => {
+            let bound = adb.resolve_default_device()?;
+            let res = launch_package(&bound, &package, false);
+            print_action_results(&[res]);
+        }
+        Some(Commands::Stop { package }) => {
+            let bound = adb.resolve_default_device()?;
+            let res = force_stop_package(&bound, &package, false);
+            print_action_results(&[res]);
+        }
         Some(Commands::Debloat {
             apply,
             restore,
@@ -118,25 +137,32 @@ fn main() -> Result<()> {
                 let res = restore_safe_debloat(&bound, dry_run);
                 print_action_results(&[res]);
             } else {
-                let enabled = collect_enabled_bloat(&bound);
-                if enabled.is_empty() {
-                    println!("No enabled non-TV bloat packages detected.");
+                let pkgs = collect_bloat_packages(&bound);
+                if pkgs.is_empty() {
+                    println!("No known non-TV bloat packages present on this device.");
                 } else {
-                    println!("Enabled non-TV packages ({}):", enabled.len());
-                    for pkg in enabled {
-                        let desc = SAFE_TV_BLOAT_PACKAGES
-                            .iter()
-                            .find(|(p, _)| *p == pkg)
-                            .map(|(_, d)| *d)
-                            .unwrap_or("");
-                        println!("  - {pkg:<48} {desc}");
+                    println!("{:<10} {:<48} DESCRIPTION", "STATE", "PACKAGE");
+                    for b in pkgs {
+                        let st = if b.enabled { "enabled" } else { "disabled" };
+                        println!("{:<10} {:<48} {}", st, b.package, b.description);
                     }
-                    println!("\nRun `boxtune debloat --apply` to disable them reversibly.");
+                    println!(
+                        "\nUse `boxtune debloat --apply` to disable or `boxtune debloat --restore` to re-enable."
+                    );
                 }
             }
         }
-        Some(Commands::Bench { package, json }) => {
+        Some(Commands::Bench {
+            package,
+            reset,
+            json,
+        }) => {
             let bound = adb.resolve_default_device()?;
+            if reset {
+                let res = reset_gfxinfo(&bound, &package);
+                print_action_results(&[res]);
+                return Ok(());
+            }
             let stats = collect_gfx_benchmark(&bound, &package)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&stats)?);
@@ -193,6 +219,12 @@ fn print_diagnostic_report(report: &DiagnosticReport) {
     if let Some(m) = &d.magisk_version {
         println!("Magisk:     {m}");
     }
+    println!(
+        "Active:     launcher={} | foreground={} | ime={}",
+        d.active_launcher.as_deref().unwrap_or("n/a"),
+        d.foreground_app.as_deref().unwrap_or("n/a"),
+        d.active_ime.as_deref().unwrap_or("n/a")
+    );
     println!(
         "Memory:     {} MB used / {} MB total ({} MB available) | ZRAM: {} / {} MB ({})",
         d.memory.used_mb,

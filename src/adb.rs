@@ -32,6 +32,10 @@ impl AdbClient {
         }
     }
 
+    pub fn adb_path(&self) -> &PathBuf {
+        &self.adb_bin
+    }
+
     pub fn serial(&self) -> Option<&str> {
         self.serial.as_deref()
     }
@@ -103,6 +107,32 @@ impl AdbClient {
             bail!("{trimmed}");
         }
         Ok(trimmed)
+    }
+
+    pub fn disconnect(&self, target: Option<&str>) -> Result<String> {
+        let mut cmd = Command::new(&self.adb_bin);
+        cmd.arg("disconnect");
+        if let Some(addr) = target {
+            cmd.arg(addr);
+        }
+        let output = cmd
+            .output()
+            .with_context(|| format!("Failed to execute {}", self.adb_bin.display()))?;
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .replace("\r\n", "\n");
+        if !output.status.success() {
+            bail!("{}", text.trim());
+        }
+        Ok(text.trim().to_string())
+    }
+
+    pub fn reboot(&self) -> Result<String> {
+        self.raw(&["reboot"])?;
+        Ok("Reboot command sent".to_string())
     }
 
     pub fn resolve_default_device(&self) -> Result<Self> {
@@ -211,7 +241,7 @@ pub fn find_adb_binary() -> Result<PathBuf> {
     }
 
     bail!(
-        "ADB binary not found in PATH or standard SDK locations. Install Android platform-tools or pass `--adb-path <path>`."
+        "ADB binary not found in PATH or standard SDK locations. Install Android platform-tools or specify the ADB path."
     )
 }
 

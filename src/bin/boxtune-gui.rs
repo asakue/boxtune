@@ -3,17 +3,24 @@
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 
 use boxtune::adb::AdbClient;
-use boxtune::diagnostics::{collect_gfx_benchmark, collect_installed_apps, run_diagnostics};
+use boxtune::diagnostics::{
+    collect_device_snapshot, collect_gfx_benchmark, collect_installed_apps, collect_top_processes,
+    run_diagnostics,
+};
 use boxtune::models::{
-    ActionResult, AdbDevice, AppInfo, DiagnosticReport, GfxStats, RootAccess, Severity,
+    ActionResult, AdbDevice, AppInfo, DiagnosticReport, GfxStats, ProcessEntry, RootAccess,
+    Severity,
 };
 use boxtune::optimizer::{
-    clean_caches, compile_package, execute_plan, prioritize_package, restore_all_defaults,
-    set_background_restriction, OptimizePlan, OptimizeProfile,
+    apply_safe_debloat, clean_caches, compile_package, execute_plan, force_stop_package,
+    is_valid_package_name, launch_package, prioritize_package, reset_gfxinfo, restore_all_defaults,
+    restore_safe_debloat, set_background_restriction, set_package_enabled, OptimizePlan,
+    OptimizeProfile,
 };
 
 const BG_DARK: Color32 = Color32::from_rgb(15, 17, 23);
@@ -36,13 +43,15 @@ enum GuiTab {
 
 enum WorkerEvent {
     DevicesLoaded(Result<Vec<AdbDevice>, String>),
-    Connected(Result<String, String>),
+    WifiStatus(Result<String, String>),
     DiagnosticsLoaded(Result<(DiagnosticReport, Vec<AppInfo>), String>),
+    ProcessesLoaded(Result<(boxtune::models::DeviceSnapshot, Vec<ProcessEntry>), String>),
     ActionsCompleted {
         results: Vec<ActionResult>,
         refresh: Result<(DiagnosticReport, Vec<AppInfo>), String>,
     },
     BenchmarkLoaded(Result<GfxStats, String>),
+    RebootSent(Result<String, String>),
 }
 
 struct OptimizeToggles {
@@ -51,6 +60,7 @@ struct OptimizeToggles {
     clean_caches: bool,
     debloat_system: bool,
     restrict_background_apps: bool,
+    aot_compile_uncompiled_media: bool,
     tune_io_scheduler: bool,
     tune_cpu_governor: bool,
     tune_vm_zram: bool,
@@ -66,6 +76,7 @@ impl Default for OptimizeToggles {
             clean_caches: true,
             debloat_system: true,
             restrict_background_apps: true,
+            aot_compile_uncompiled_media: false,
             tune_io_scheduler: true,
             tune_cpu_governor: true,
             tune_vm_zram: true,
@@ -77,10 +88,13 @@ impl Default for OptimizeToggles {
 
 struct BoxtuneGui {
     adb_base: Option<AdbClient>,
+    adb_path_input: String,
+    show_adb_config: bool,
     adb_error: Option<String>,
     devices: Vec<AdbDevice>,
     selected_serial: Option<String>,
     wifi_input: String,
+    confirm_reboot: bool,
 
     tab: GuiTab,
     report: Option<DiagnosticReport>,
@@ -88,6 +102,8 @@ struct BoxtuneGui {
     app_filter: String,
     bench_pkg: String,
     bench_stats: Option<GfxStats>,
+    auto_refresh_procs: bool,
+    last_proc_refresh: Instant,
 
     toggles: OptimizeToggles,
     logs: Vec<ActionResult>,
@@ -103,23 +119,39 @@ impl BoxtuneGui {
         apply_theme(&cc.egui_ctx);
         let (tx, rx) = mpsc::channel();
 
-        let (adb_base, adb_error) = match AdbClient::discover(adb_path, None) {
-            Ok(client) => (Some(client), None),
-            Err(e) => (None, Some(e.to_string())),
-        };
+        let (adb_base, adb_path_input, adb_error, show_adb_config) =
+            match AdbClient::discover(adb_path.clone(), None) {
+                Ok(client) => {
+                    let path_str = client.adb_path().display().to_string();
+                    (Some(client), path_str, None, false)
+                }
+                Err(e) => (
+                    None,
+                    adb_path
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default(),
+                    Some(e.to_string()),
+                    true,
+                ),
+            };
 
         let mut app = Self {
             adb_base,
+            adb_path_input,
+            show_adb_config,
             adb_error,
             devices: Vec::new(),
             selected_serial: None,
             wifi_input: String::new(),
+            confirm_reboot: false,
             tab: GuiTab::Overview,
             report: None,
             all_apps: Vec::new(),
             app_filter: String::new(),
-            bench_pkg: "ru.kinopoisk.tv".to_string(),
+            bench_pkg: String::new(),
             bench_stats: None,
+            auto_refresh_procs: false,
+            last_proc_refresh: Instant::now(),
             toggles: OptimizeToggles::default(),
             logs: Vec::new(),
             busy_message: None,
@@ -135,6 +167,29 @@ impl BoxtuneGui {
         }
 
         app
+    }
+
+    fn apply_adb_path(&mut self, ctx: &egui::Context) {
+        let trimmed = self.adb_path_input.trim();
+        let custom = if trimmed.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(trimmed))
+        };
+        match AdbClient::discover(custom, None) {
+            Ok(client) => {
+                self.adb_path_input = client.adb_path().display().to_string();
+                self.adb_base = Some(client);
+                self.adb_error = None;
+                self.show_adb_config = false;
+                self.scan_devices(ctx);
+            }
+            Err(e) => {
+                self.adb_base = None;
+                self.adb_error = Some(e.to_string());
+                self.status_line = format!("ADB error: {e}");
+            }
+        }
     }
 
     fn bound_adb(&self) -> Option<AdbClient> {
@@ -170,7 +225,41 @@ impl BoxtuneGui {
         let ctx = ctx.clone();
         thread::spawn(move || {
             let res = adb.connect(&addr).map_err(|e| e.to_string());
-            let _ = tx.send(WorkerEvent::Connected(res));
+            let _ = tx.send(WorkerEvent::WifiStatus(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn disconnect_wifi(&mut self, ctx: &egui::Context) {
+        let Some(adb) = self.adb_base.clone() else {
+            return;
+        };
+        let target = self
+            .selected_serial
+            .as_deref()
+            .filter(|s| s.contains(':'))
+            .map(|s| s.to_string());
+        self.busy_message = Some("Disconnecting Wi-Fi ADB...".to_string());
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let res = adb.disconnect(target.as_deref()).map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::WifiStatus(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn reboot_device(&mut self, ctx: &egui::Context) {
+        let Some(adb) = self.bound_adb() else {
+            return;
+        };
+        self.confirm_reboot = false;
+        self.busy_message = Some("Sending reboot command...".to_string());
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let res = adb.reboot().map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::RebootSent(res));
             ctx.request_repaint();
         });
     }
@@ -186,11 +275,35 @@ impl BoxtuneGui {
         thread::spawn(move || {
             let res = run_diagnostics(&adb)
                 .map(|r| {
-                    let apps = collect_installed_apps(&adb, r.device.root, false);
+                    let apps = collect_installed_apps(
+                        &adb,
+                        r.device.root,
+                        r.device.active_launcher.as_deref(),
+                        false,
+                    );
                     (r, apps)
                 })
                 .map_err(|e| e.to_string());
             let _ = tx.send(WorkerEvent::DiagnosticsLoaded(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn refresh_processes_light(&mut self, ctx: &egui::Context) {
+        let Some(adb) = self.bound_adb() else {
+            return;
+        };
+        self.last_proc_refresh = Instant::now();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let res = collect_device_snapshot(&adb)
+                .map(|snap| {
+                    let procs = collect_top_processes(&adb, 15);
+                    (snap, procs)
+                })
+                .map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::ProcessesLoaded(res));
             ctx.request_repaint();
         });
     }
@@ -206,7 +319,12 @@ impl BoxtuneGui {
             let results = execute_plan(&adb, &report.device, &plan);
             let refresh = run_diagnostics(&adb)
                 .map(|r| {
-                    let apps = collect_installed_apps(&adb, r.device.root, false);
+                    let apps = collect_installed_apps(
+                        &adb,
+                        r.device.root,
+                        r.device.active_launcher.as_deref(),
+                        false,
+                    );
                     (r, apps)
                 })
                 .map_err(|e| e.to_string());
@@ -230,7 +348,12 @@ impl BoxtuneGui {
             let results = f(&adb, root);
             let refresh = run_diagnostics(&adb)
                 .map(|r| {
-                    let apps = collect_installed_apps(&adb, r.device.root, false);
+                    let apps = collect_installed_apps(
+                        &adb,
+                        r.device.root,
+                        r.device.active_launcher.as_deref(),
+                        false,
+                    );
                     (r, apps)
                 })
                 .map_err(|e| e.to_string());
@@ -245,6 +368,7 @@ impl BoxtuneGui {
         };
         let pkg = self.bench_pkg.trim().to_string();
         if pkg.is_empty() {
+            self.status_line = "Select or enter a package name first.".to_string();
             return;
         }
         self.busy_message = Some(format!("Reading gfxinfo for {pkg}..."));
@@ -259,9 +383,9 @@ impl BoxtuneGui {
 
     fn poll_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.rx.try_recv() {
-            self.busy_message = None;
             match ev {
                 WorkerEvent::DevicesLoaded(Ok(devs)) => {
+                    self.busy_message = None;
                     self.devices = devs;
                     let online = self
                         .devices
@@ -289,22 +413,27 @@ impl BoxtuneGui {
                     } else {
                         self.report = None;
                         self.all_apps.clear();
+                        self.bench_stats = None;
                         self.status_line =
                             "No online ADB devices found. Connect USB or enter Wi-Fi IP above."
                                 .to_string();
                     }
                 }
                 WorkerEvent::DevicesLoaded(Err(err)) => {
+                    self.busy_message = None;
                     self.status_line = format!("Failed to scan devices: {err}");
                 }
-                WorkerEvent::Connected(Ok(msg)) => {
+                WorkerEvent::WifiStatus(Ok(msg)) => {
+                    self.busy_message = None;
                     self.status_line = msg;
                     self.scan_devices(ctx);
                 }
-                WorkerEvent::Connected(Err(err)) => {
-                    self.status_line = format!("Wi-Fi connect failed: {err}");
+                WorkerEvent::WifiStatus(Err(err)) => {
+                    self.busy_message = None;
+                    self.status_line = format!("Wi-Fi ADB error: {err}");
                 }
                 WorkerEvent::DiagnosticsLoaded(Ok((report, apps))) => {
+                    self.busy_message = None;
                     let has_root = report.device.root.is_available();
                     if !has_root {
                         self.toggles.tune_io_scheduler = false;
@@ -312,9 +441,13 @@ impl BoxtuneGui {
                         self.toggles.tune_vm_zram = false;
                         self.toggles.persist_magisk_boot = false;
                     }
-                    if let Some(first_media) = apps.iter().find(|a| a.is_media_app) {
-                        if self.bench_pkg.is_empty() {
+                    if self.bench_pkg.is_empty() {
+                        if let Some(fg) = &report.device.foreground_app {
+                            self.bench_pkg = fg.clone();
+                        } else if let Some(first_media) = apps.iter().find(|a| a.is_media_app) {
                             self.bench_pkg = first_media.package.clone();
+                        } else if let Some(first) = apps.first() {
+                            self.bench_pkg = first.package.clone();
                         }
                     }
                     self.status_line = format!(
@@ -325,11 +458,21 @@ impl BoxtuneGui {
                     );
                     self.report = Some(report);
                     self.all_apps = apps;
+                    self.last_proc_refresh = Instant::now();
                 }
                 WorkerEvent::DiagnosticsLoaded(Err(err)) => {
+                    self.busy_message = None;
                     self.status_line = format!("Diagnostics failed: {err}");
                 }
+                WorkerEvent::ProcessesLoaded(Ok((snap, procs))) => {
+                    if let Some(r) = &mut self.report {
+                        r.device = snap;
+                        r.top_processes = procs;
+                    }
+                }
+                WorkerEvent::ProcessesLoaded(Err(_)) => {}
                 WorkerEvent::ActionsCompleted { results, refresh } => {
+                    self.busy_message = None;
                     let ok = results.iter().filter(|r| r.ok && !r.skipped).count();
                     let fail = results.iter().filter(|r| !r.ok).count();
                     self.logs.extend(results);
@@ -340,6 +483,7 @@ impl BoxtuneGui {
                     self.status_line = format!("Completed: {ok} applied, {fail} failed.");
                 }
                 WorkerEvent::BenchmarkLoaded(Ok(stats)) => {
+                    self.busy_message = None;
                     self.status_line = format!(
                         "Benchmark loaded for {} ({} frames)",
                         stats.package, stats.total_frames
@@ -347,7 +491,19 @@ impl BoxtuneGui {
                     self.bench_stats = Some(stats);
                 }
                 WorkerEvent::BenchmarkLoaded(Err(err)) => {
+                    self.busy_message = None;
                     self.status_line = format!("Benchmark failed: {err}");
+                }
+                WorkerEvent::RebootSent(Ok(msg)) => {
+                    self.busy_message = None;
+                    self.report = None;
+                    self.all_apps.clear();
+                    self.status_line =
+                        format!("{msg}. Wait for the TV box to boot, then click Rescan.");
+                }
+                WorkerEvent::RebootSent(Err(err)) => {
+                    self.busy_message = None;
+                    self.status_line = format!("Reboot failed: {err}");
                 }
             }
         }
@@ -364,6 +520,7 @@ impl BoxtuneGui {
         self.toggles.clean_caches = p.clean_caches;
         self.toggles.debloat_system = p.debloat_system;
         self.toggles.restrict_background_apps = p.restrict_background_apps;
+        self.toggles.aot_compile_uncompiled_media = matches!(profile, OptimizeProfile::Aggressive);
         self.toggles.tune_io_scheduler = p.tune_io_scheduler;
         self.toggles.tune_cpu_governor = p.tune_cpu_governor;
         self.toggles.tune_vm_zram = p.tune_vm_zram;
@@ -405,7 +562,7 @@ impl BoxtuneGui {
                     let mut changed_serial = None;
                     egui::ComboBox::from_id_salt("device_picker")
                         .selected_text(current_label)
-                        .width(210.0)
+                        .width(185.0)
                         .show_ui(ui, |ui| {
                             for d in &self.devices {
                                 let label = format!(
@@ -438,8 +595,8 @@ impl BoxtuneGui {
                     ui.separator();
                     ui.add(
                         egui::TextEdit::singleline(&mut self.wifi_input)
-                            .hint_text("Wi-Fi IP (e.g. 192.168.0.42)")
-                            .desired_width(175.0),
+                            .hint_text("Wi-Fi IP (192.168.0.42)")
+                            .desired_width(155.0),
                     );
                     if ui
                         .add_enabled(enabled, egui::Button::new("Connect"))
@@ -447,8 +604,40 @@ impl BoxtuneGui {
                     {
                         self.connect_wifi(ctx);
                     }
+                    if self
+                        .selected_serial
+                        .as_deref()
+                        .is_some_and(|s| s.contains(':'))
+                        && ui
+                            .add_enabled(enabled, egui::Button::new("Disconnect"))
+                            .clicked()
+                    {
+                        self.disconnect_wifi(ctx);
+                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("ADB...").clicked() {
+                            self.show_adb_config = !self.show_adb_config;
+                        }
+                        if self.report.is_some() {
+                            if self.confirm_reboot {
+                                if ui
+                                    .button(RichText::new("Confirm Reboot").color(RED).strong())
+                                    .clicked()
+                                {
+                                    self.reboot_device(ctx);
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    self.confirm_reboot = false;
+                                }
+                            } else if ui
+                                .add_enabled(enabled, egui::Button::new("Reboot"))
+                                .clicked()
+                            {
+                                self.confirm_reboot = true;
+                            }
+                        }
+
                         if let Some(r) = &self.report {
                             let d = &r.device;
                             let root_color = if d.root.is_available() { GREEN } else { AMBER };
@@ -464,11 +653,26 @@ impl BoxtuneGui {
                     });
                 });
 
+                if self.show_adb_config {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("ADB binary path:").color(TEXT_MUTED));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.adb_path_input)
+                                .hint_text("Leave empty for auto-detect or enter path to adb")
+                                .desired_width(420.0),
+                        );
+                        if ui.button("Apply ADB Path").clicked() {
+                            self.apply_adb_path(ctx);
+                        }
+                    });
+                }
+
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let tabs = [
                         (GuiTab::Overview, "Overview & Diagnostics"),
-                        (GuiTab::Optimize, "Optimize"),
+                        (GuiTab::Optimize, "Optimize & Debloat"),
                         (GuiTab::Apps, "Apps & AOT"),
                         (GuiTab::Benchmark, "Benchmark & Processes"),
                         (GuiTab::Log, "Action Log"),
@@ -518,6 +722,7 @@ impl BoxtuneGui {
                 ui.add_space(6.0);
                 if let Some(err) = &self.adb_error {
                     ui.label(RichText::new(err).color(RED));
+                    ui.label("Specify the path to `adb` / `adb.exe` in the ADB bar above and click Apply.");
                 } else {
                     ui.label(
                         "Connect your TV box over USB with USB Debugging enabled, or enter its IP address in the top bar for Wi-Fi ADB.",
@@ -577,6 +782,16 @@ impl BoxtuneGui {
                         );
                         kv(ui, "SoC / ABI", &format!("{} ({})", d.hardware, d.abi));
                         kv(ui, "Kernel", &d.kernel);
+                        kv(
+                            ui,
+                            "Foreground App",
+                            d.foreground_app.as_deref().unwrap_or("n/a"),
+                        );
+                        kv(
+                            ui,
+                            "Active Launcher",
+                            d.active_launcher.as_deref().unwrap_or("n/a"),
+                        );
                         kv(
                             ui,
                             "Display",
@@ -756,156 +971,304 @@ impl BoxtuneGui {
             .is_some_and(|r| r.device.root.is_available());
         let connected = self.report.is_some();
         let busy = self.busy_message.is_some();
+        let bloat_list = self
+            .report
+            .as_ref()
+            .map(|r| r.bloat_packages.clone())
+            .unwrap_or_default();
+        let uncompiled_media: Vec<String> = self
+            .all_apps
+            .iter()
+            .filter(|a| {
+                a.is_media_app && a.dexopt_status != "speed" && a.dexopt_status != "everything"
+            })
+            .map(|a| a.package.clone())
+            .collect();
 
-        card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Presets:").strong());
-                if ui.button("Safe").clicked() {
-                    self.apply_preset(OptimizeProfile::Safe);
-                }
-                if ui.button("Balanced").clicked() {
-                    self.apply_preset(OptimizeProfile::Balanced);
-                }
-                if ui.button("Aggressive").clicked() {
-                    self.apply_preset(OptimizeProfile::Aggressive);
-                }
-                ui.separator();
+        let mut pending_bloat_toggle: Option<(String, bool)> = None;
+        let mut trigger_debloat_all = false;
+        let mut trigger_restore_bloat = false;
+
+        ui.columns(2, |cols| {
+            card(&mut cols[0], |ui| {
+                ui.label(RichText::new("Optimization Plan").strong().size(15.0));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Presets:").color(TEXT_MUTED));
+                    if ui.button("Safe").clicked() {
+                        self.apply_preset(OptimizeProfile::Safe);
+                    }
+                    if ui.button("Balanced").clicked() {
+                        self.apply_preset(OptimizeProfile::Balanced);
+                    }
+                    if ui.button("Aggressive").clicked() {
+                        self.apply_preset(OptimizeProfile::Aggressive);
+                    }
+                });
                 ui.checkbox(
                     &mut self.toggles.dry_run,
-                    "Dry run (preview commands without applying)",
+                    "Dry run (preview actions without applying)",
                 );
-            });
-
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new("Standard ADB Optimizations (no root required)")
-                    .strong()
-                    .color(ACCENT),
-            );
-            ui.add_space(4.0);
-            ui.checkbox(
-                &mut self.toggles.disable_animations,
-                "Disable UI animations (window / transition / animator scale = 0)",
-            );
-            ui.checkbox(
-                &mut self.toggles.cap_cached_processes,
-                "Cap cached background processes (max_cached_processes = 8)",
-            );
-            ui.checkbox(
-                &mut self.toggles.clean_caches,
-                "Trim application caches safely (never deletes logins or user data)",
-            );
-            ui.checkbox(
-                &mut self.toggles.debloat_system,
-                "Disable unused non-TV system packages reversibly (pm disable-user)",
-            );
-            ui.checkbox(
-                &mut self.toggles.restrict_background_apps,
-                "Restrict background execution for idle third-party apps (appops)",
-            );
-
-            ui.add_space(12.0);
-            let root_title = if has_root {
-                "Root Kernel Optimizations (unlocked)"
-            } else {
-                "Root Kernel Optimizations (requires root on TV box)"
-            };
-            ui.label(RichText::new(root_title).strong().color(if has_root {
-                GREEN
-            } else {
-                TEXT_MUTED
-            }));
-            ui.add_space(4.0);
-
-            ui.add_enabled_ui(has_root, |ui| {
-                ui.checkbox(
-                    &mut self.toggles.tune_io_scheduler,
-                    "Switch eMMC I/O scheduler to noop/none + iostats=0 + read_ahead=256KB",
-                );
-                ui.checkbox(
-                    &mut self.toggles.tune_cpu_governor,
-                    "Tune CPU governor (interactive/schedutil) for instant remote responsiveness",
-                );
-                ui.checkbox(
-                    &mut self.toggles.tune_vm_zram,
-                    "Tune VM & ZRAM (swappiness=100, vfs_cache_pressure=60, dirty_ratio=10)",
-                );
-                ui.checkbox(
-                    &mut self.toggles.persist_magisk_boot,
-                    "Install persistent Magisk boot script (/data/adb/service.d/99_boxtune.sh)",
-                );
-            });
-
-            ui.add_space(14.0);
-            ui.horizontal(|ui| {
-                let apply_label = if self.toggles.dry_run {
-                    "Preview Selected (Dry Run)"
-                } else {
-                    "Apply Selected Optimizations"
-                };
-                if ui
-                    .add_enabled(
-                        connected && !busy,
-                        egui::Button::new(
-                            RichText::new(apply_label).strong().color(Color32::BLACK),
-                        )
-                        .fill(ACCENT)
-                        .min_size(Vec2::new(210.0, 32.0)),
-                    )
-                    .clicked()
-                {
-                    let plan = OptimizePlan {
-                        disable_animations: self.toggles.disable_animations,
-                        cap_cached_processes: self.toggles.cap_cached_processes,
-                        clean_caches: self.toggles.clean_caches,
-                        debloat_system: self.toggles.debloat_system,
-                        restrict_background_apps: self.toggles.restrict_background_apps,
-                        aot_compile_packages: Vec::new(),
-                        tune_io_scheduler: has_root && self.toggles.tune_io_scheduler,
-                        tune_cpu_governor: has_root && self.toggles.tune_cpu_governor,
-                        tune_vm_zram: has_root && self.toggles.tune_vm_zram,
-                        persist_magisk_boot: has_root && self.toggles.persist_magisk_boot,
-                        dry_run: self.toggles.dry_run,
-                    };
-                    self.run_optimize_plan(ctx, plan, "Executing optimization plan...");
-                    self.tab = GuiTab::Log;
-                }
 
                 ui.add_space(8.0);
-                let dry = self.toggles.dry_run;
-                if ui
-                    .add_enabled(
-                        connected && !busy,
-                        egui::Button::new("Restore Defaults").min_size(Vec2::new(140.0, 32.0)),
-                    )
-                    .clicked()
-                {
-                    if let Some(report) = self.report.clone() {
-                        self.run_single_action(
-                            ctx,
-                            "Restoring default settings...",
-                            move |adb, _| {
-                                restore_all_defaults(adb, &report.device, dry).unwrap_or_else(|e| {
-                                    vec![ActionResult {
-                                        step: "Restore defaults".to_string(),
-                                        ok: false,
-                                        skipped: false,
-                                        dry_run: dry,
-                                        detail: e.to_string(),
-                                    }]
-                                })
-                            },
-                        );
+                ui.label(
+                    RichText::new("Standard ADB Optimizations")
+                        .strong()
+                        .color(ACCENT),
+                );
+                ui.checkbox(
+                    &mut self.toggles.disable_animations,
+                    "Disable UI animations (window/transition/animator = 0)",
+                );
+                ui.checkbox(
+                    &mut self.toggles.cap_cached_processes,
+                    "Cap cached background processes (max_cached_processes = 8)",
+                );
+                ui.checkbox(
+                    &mut self.toggles.clean_caches,
+                    "Trim application caches safely (preserves logins)",
+                );
+                ui.checkbox(
+                    &mut self.toggles.debloat_system,
+                    "Disable enabled non-TV system packages (reversible)",
+                );
+                ui.checkbox(
+                    &mut self.toggles.restrict_background_apps,
+                    "Restrict background execution for idle 3rd-party apps",
+                );
+                ui.checkbox(
+                    &mut self.toggles.aot_compile_uncompiled_media,
+                    format!(
+                        "AOT-compile {} uncompiled media/core app(s) (`speed`)",
+                        uncompiled_media.len()
+                    ),
+                );
+
+                ui.add_space(8.0);
+                let root_title = if has_root {
+                    "Root Kernel Optimizations (unlocked)"
+                } else {
+                    "Root Kernel Optimizations (requires root)"
+                };
+                ui.label(RichText::new(root_title).strong().color(if has_root {
+                    GREEN
+                } else {
+                    TEXT_MUTED
+                }));
+                ui.add_enabled_ui(has_root, |ui| {
+                    ui.checkbox(
+                        &mut self.toggles.tune_io_scheduler,
+                        "Switch eMMC I/O scheduler to noop/none + ra=256KB",
+                    );
+                    ui.checkbox(
+                        &mut self.toggles.tune_cpu_governor,
+                        "Tune CPU governor for TV remote responsiveness",
+                    );
+                    ui.checkbox(
+                        &mut self.toggles.tune_vm_zram,
+                        "Tune VM & ZRAM (swappiness=100, dirty_ratio=10)",
+                    );
+                    ui.checkbox(
+                        &mut self.toggles.persist_magisk_boot,
+                        "Install Magisk boot script (99_boxtune.sh)",
+                    );
+                });
+
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    let apply_label = if self.toggles.dry_run {
+                        "Preview Selected"
+                    } else {
+                        "Apply Selected"
+                    };
+                    if ui
+                        .add_enabled(
+                            connected && !busy,
+                            egui::Button::new(
+                                RichText::new(apply_label).strong().color(Color32::BLACK),
+                            )
+                            .fill(ACCENT)
+                            .min_size(Vec2::new(150.0, 30.0)),
+                        )
+                        .clicked()
+                    {
+                        let aot_list = if self.toggles.aot_compile_uncompiled_media {
+                            uncompiled_media.clone()
+                        } else {
+                            Vec::new()
+                        };
+                        let plan = OptimizePlan {
+                            disable_animations: self.toggles.disable_animations,
+                            cap_cached_processes: self.toggles.cap_cached_processes,
+                            clean_caches: self.toggles.clean_caches,
+                            debloat_system: self.toggles.debloat_system,
+                            restrict_background_apps: self.toggles.restrict_background_apps,
+                            aot_compile_packages: aot_list,
+                            tune_io_scheduler: has_root && self.toggles.tune_io_scheduler,
+                            tune_cpu_governor: has_root && self.toggles.tune_cpu_governor,
+                            tune_vm_zram: has_root && self.toggles.tune_vm_zram,
+                            persist_magisk_boot: has_root && self.toggles.persist_magisk_boot,
+                            dry_run: self.toggles.dry_run,
+                        };
+                        self.run_optimize_plan(ctx, plan, "Executing optimization plan...");
                         self.tab = GuiTab::Log;
                     }
+
+                    let dry = self.toggles.dry_run;
+                    if ui
+                        .add_enabled(
+                            connected && !busy,
+                            egui::Button::new("Restore Defaults").min_size(Vec2::new(130.0, 30.0)),
+                        )
+                        .clicked()
+                    {
+                        if let Some(report) = self.report.clone() {
+                            self.run_single_action(
+                                ctx,
+                                "Restoring default settings...",
+                                move |adb, _| {
+                                    restore_all_defaults(adb, &report.device, dry).unwrap_or_else(
+                                        |e| {
+                                            vec![ActionResult {
+                                                step: "Restore defaults".to_string(),
+                                                ok: false,
+                                                skipped: false,
+                                                dry_run: dry,
+                                                detail: e.to_string(),
+                                            }]
+                                        },
+                                    )
+                                },
+                            );
+                            self.tab = GuiTab::Log;
+                        }
+                    }
+                });
+            });
+
+            card(&mut cols[1], |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Reversible TV Debloat ({})", bloat_list.len()))
+                            .strong()
+                            .size(15.0),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                connected && !busy,
+                                egui::Button::new("Restore All").small(),
+                            )
+                            .clicked()
+                        {
+                            trigger_restore_bloat = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                connected && !busy,
+                                egui::Button::new("Disable All").small(),
+                            )
+                            .clicked()
+                        {
+                            trigger_debloat_all = true;
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+
+                if bloat_list.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "No known non-TV system bloat packages present on this device.",
+                        )
+                        .color(TEXT_MUTED),
+                    );
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(430.0)
+                        .show(ui, |ui| {
+                            egui::Grid::new("bloat_grid")
+                                .striped(true)
+                                .num_columns(3)
+                                .spacing([8.0, 5.0])
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("Package").strong().color(ACCENT));
+                                    ui.label(RichText::new("State").strong().color(ACCENT));
+                                    ui.label(RichText::new("Action").strong().color(ACCENT));
+                                    ui.end_row();
+                                    for b in &bloat_list {
+                                        ui.vertical(|ui| {
+                                            ui.label(&b.package);
+                                            ui.label(
+                                                RichText::new(&b.description)
+                                                    .small()
+                                                    .color(TEXT_MUTED),
+                                            );
+                                        });
+                                        if b.enabled {
+                                            ui.label(RichText::new("enabled").color(AMBER));
+                                            if ui
+                                                .add_enabled(
+                                                    !busy,
+                                                    egui::Button::new("Disable").small(),
+                                                )
+                                                .clicked()
+                                            {
+                                                pending_bloat_toggle =
+                                                    Some((b.package.clone(), false));
+                                            }
+                                        } else {
+                                            ui.label(RichText::new("disabled").color(GREEN));
+                                            if ui
+                                                .add_enabled(
+                                                    !busy,
+                                                    egui::Button::new("Enable").small(),
+                                                )
+                                                .clicked()
+                                            {
+                                                pending_bloat_toggle =
+                                                    Some((b.package.clone(), true));
+                                            }
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
+                        });
                 }
             });
         });
+
+        let dry = self.toggles.dry_run;
+        if let Some((pkg, enable)) = pending_bloat_toggle {
+            let label = if enable {
+                format!("Enabling {pkg}...")
+            } else {
+                format!("Disabling {pkg}...")
+            };
+            self.run_single_action(ctx, &label, move |adb, _| {
+                vec![set_package_enabled(adb, &pkg, enable, dry)]
+            });
+        } else if trigger_debloat_all {
+            self.run_single_action(ctx, "Disabling non-TV bloat packages...", move |adb, _| {
+                vec![apply_safe_debloat(adb, dry)]
+            });
+        } else if trigger_restore_bloat {
+            self.run_single_action(ctx, "Re-enabling debloated packages...", move |adb, _| {
+                vec![restore_safe_debloat(adb, dry)]
+            });
+        }
     }
 
     fn draw_apps(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let busy = self.busy_message.is_some();
         let apps = self.all_apps.clone();
+        let uncompiled_media: Vec<String> = apps
+            .iter()
+            .filter(|a| {
+                a.is_media_app && a.dexopt_status != "speed" && a.dexopt_status != "everything"
+            })
+            .map(|a| a.package.clone())
+            .collect();
 
         card(ui, |ui| {
             ui.horizontal(|ui| {
@@ -913,13 +1276,37 @@ impl BoxtuneGui {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.app_filter)
                         .hint_text("Search package name...")
-                        .desired_width(260.0),
+                        .desired_width(240.0),
                 );
                 ui.label(
                     RichText::new(format!("{} package(s)", apps.len()))
                         .small()
                         .color(TEXT_MUTED),
                 );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !uncompiled_media.is_empty()
+                        && ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new(format!(
+                                    "Compile {} Uncompiled Media Apps",
+                                    uncompiled_media.len()
+                                )),
+                            )
+                            .clicked()
+                    {
+                        let list = uncompiled_media.clone();
+                        self.run_single_action(
+                            ctx,
+                            "AOT-compiling uncompiled media apps (may take several minutes)...",
+                            move |adb, _| {
+                                list.into_iter()
+                                    .map(|p| compile_package(adb, &p, "speed", false))
+                                    .collect()
+                            },
+                        );
+                    }
+                });
             });
             ui.add_space(8.0);
 
@@ -994,7 +1381,7 @@ impl BoxtuneGui {
 
                                 ui.horizontal(|ui| {
                                     if ui
-                                        .add_enabled(!busy, egui::Button::new("AOT speed").small())
+                                        .add_enabled(!busy, egui::Button::new("AOT").small())
                                         .clicked()
                                     {
                                         pending = Some(("compile", app.package.clone(), false));
@@ -1021,10 +1408,22 @@ impl BoxtuneGui {
                                         ));
                                     }
                                     if ui
-                                        .add_enabled(!busy, egui::Button::new("Prioritize").small())
+                                        .add_enabled(!busy, egui::Button::new("Prio").small())
                                         .clicked()
                                     {
                                         pending = Some(("prio", app.package.clone(), false));
+                                    }
+                                    if ui
+                                        .add_enabled(!busy, egui::Button::new("Launch").small())
+                                        .clicked()
+                                    {
+                                        pending = Some(("launch", app.package.clone(), false));
+                                    }
+                                    if ui
+                                        .add_enabled(!busy, egui::Button::new("Stop").small())
+                                        .clicked()
+                                    {
+                                        pending = Some(("stop", app.package.clone(), false));
                                     }
                                 });
                                 ui.end_row();
@@ -1060,6 +1459,18 @@ impl BoxtuneGui {
                             vec![prioritize_package(adb, &pkg, false)]
                         });
                     }
+                    "launch" => {
+                        let msg = format!("Launching {pkg} on TV...");
+                        self.run_single_action(ctx, &msg, move |adb, _| {
+                            vec![launch_package(adb, &pkg, false)]
+                        });
+                    }
+                    "stop" => {
+                        let msg = format!("Stopping {pkg}...");
+                        self.run_single_action(ctx, &msg, move |adb, _| {
+                            vec![force_stop_package(adb, &pkg, false)]
+                        });
+                    }
                     _ => {}
                 }
             }
@@ -1070,21 +1481,84 @@ impl BoxtuneGui {
         let busy = self.busy_message.is_some();
         let connected = self.report.is_some();
 
+        if self.auto_refresh_procs
+            && connected
+            && !busy
+            && self.last_proc_refresh.elapsed() >= Duration::from_secs(3)
+        {
+            self.refresh_processes_light(ctx);
+        }
+        if self.auto_refresh_procs {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+
+        let installed_pkgs: Vec<String> = self.all_apps.iter().map(|a| a.package.clone()).collect();
+        let mut stop_proc_pkg: Option<String> = None;
+
         ui.columns(2, |cols| {
             card(&mut cols[0], |ui| {
-                ui.label(RichText::new("App Frame Benchmark (gfxinfo)").strong().size(15.0));
+                ui.label(
+                    RichText::new("App Frame Benchmark (gfxinfo)")
+                        .strong()
+                        .size(15.0),
+                );
                 ui.add_space(6.0);
+
                 ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("bench_pkg_picker")
+                        .selected_text(if self.bench_pkg.is_empty() {
+                            "Select installed app"
+                        } else {
+                            &self.bench_pkg
+                        })
+                        .width(230.0)
+                        .show_ui(ui, |ui| {
+                            for p in &installed_pkgs {
+                                if ui.selectable_label(&self.bench_pkg == p, p).clicked() {
+                                    self.bench_pkg = p.clone();
+                                }
+                            }
+                        });
                     ui.add(
                         egui::TextEdit::singleline(&mut self.bench_pkg)
-                            .hint_text("Package name (e.g. ru.kinopoisk.tv)")
-                            .desired_width(240.0),
+                            .hint_text("or type package name")
+                            .desired_width(165.0),
                     );
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
                     if ui
                         .add_enabled(connected && !busy, egui::Button::new("Run Benchmark"))
                         .clicked()
                     {
                         self.run_benchmark(ctx);
+                    }
+                    if ui
+                        .add_enabled(connected && !busy, egui::Button::new("Reset Counters"))
+                        .clicked()
+                    {
+                        let pkg = self.bench_pkg.trim().to_string();
+                        if !pkg.is_empty() {
+                            self.run_single_action(
+                                ctx,
+                                &format!("Resetting gfxinfo for {pkg}..."),
+                                move |adb, _| vec![reset_gfxinfo(adb, &pkg)],
+                            );
+                        }
+                    }
+                    if ui
+                        .add_enabled(connected && !busy, egui::Button::new("Launch App"))
+                        .clicked()
+                    {
+                        let pkg = self.bench_pkg.trim().to_string();
+                        if !pkg.is_empty() {
+                            self.run_single_action(
+                                ctx,
+                                &format!("Launching {pkg}..."),
+                                move |adb, _| vec![launch_package(adb, &pkg, false)],
+                            );
+                        }
                     }
                 });
                 ui.add_space(10.0);
@@ -1119,7 +1593,7 @@ impl BoxtuneGui {
                 } else {
                     ui.label(
                         RichText::new(
-                            "Enter a running package name and click Run Benchmark to capture frame times and memory usage.",
+                            "Select an app, optionally Reset Counters, navigate on the TV, and click Run Benchmark.",
                         )
                         .color(TEXT_MUTED),
                     );
@@ -1127,25 +1601,68 @@ impl BoxtuneGui {
             });
 
             card(&mut cols[1], |ui| {
-                ui.label(RichText::new("Top Memory Consumers (PSS)").strong().size(15.0));
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Top Memory Consumers (PSS)")
+                            .strong()
+                            .size(15.0),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.checkbox(&mut self.auto_refresh_procs, "Auto (3s)");
+                        if ui
+                            .add_enabled(connected && !busy, egui::Button::new("Refresh").small())
+                            .clicked()
+                        {
+                            self.refresh_processes_light(ctx);
+                        }
+                    });
+                });
                 ui.add_space(6.0);
                 if let Some(r) = &self.report {
+                    ui.label(
+                        RichText::new(format!(
+                            "Load: {}  |  Active: {}",
+                            r.device.cpu.load_avg.as_deref().unwrap_or("n/a"),
+                            r.device.foreground_app.as_deref().unwrap_or("n/a")
+                        ))
+                        .small()
+                        .color(TEXT_MUTED),
+                    );
+                    ui.add_space(4.0);
                     egui::ScrollArea::vertical()
-                        .max_height(430.0)
+                        .max_height(400.0)
                         .show(ui, |ui| {
                             egui::Grid::new("proc_grid")
                                 .striped(true)
-                                .num_columns(3)
-                                .spacing([12.0, 5.0])
+                                .num_columns(4)
+                                .spacing([10.0, 5.0])
                                 .show(ui, |ui| {
                                     ui.label(RichText::new("PID").strong().color(ACCENT));
                                     ui.label(RichText::new("PSS").strong().color(ACCENT));
                                     ui.label(RichText::new("Process").strong().color(ACCENT));
+                                    ui.label(RichText::new("Action").strong().color(ACCENT));
                                     ui.end_row();
                                     for p in &r.top_processes {
                                         ui.label(p.pid.to_string());
                                         ui.label(format!("{:.1} MB", p.pss_mb));
                                         ui.label(&p.name);
+                                        let base_pkg = p.name.split(':').next().unwrap_or("");
+                                        if is_valid_package_name(base_pkg)
+                                            && base_pkg != "com.android.systemui"
+                                            && r.device.active_launcher.as_deref() != Some(base_pkg)
+                                        {
+                                            if ui
+                                                .add_enabled(
+                                                    !busy,
+                                                    egui::Button::new("Stop").small(),
+                                                )
+                                                .clicked()
+                                            {
+                                                stop_proc_pkg = Some(base_pkg.to_string());
+                                            }
+                                        } else {
+                                            ui.label("");
+                                        }
                                         ui.end_row();
                                     }
                                 });
@@ -1153,6 +1670,12 @@ impl BoxtuneGui {
                 }
             });
         });
+
+        if let Some(pkg) = stop_proc_pkg {
+            self.run_single_action(ctx, &format!("Stopping {pkg}..."), move |adb, _| {
+                vec![force_stop_package(adb, &pkg, false)]
+            });
+        }
     }
 
     fn draw_log(&mut self, ui: &mut egui::Ui) {
@@ -1263,8 +1786,8 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(format!("boxtune v{}", env!("CARGO_PKG_VERSION")))
-            .with_inner_size([1080.0, 690.0])
-            .with_min_inner_size([840.0, 540.0]),
+            .with_inner_size([1140.0, 710.0])
+            .with_min_inner_size([880.0, 560.0]),
         ..Default::default()
     };
 

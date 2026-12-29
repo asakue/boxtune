@@ -93,6 +93,9 @@ pub struct DeviceSnapshot {
     pub kernel: String,
     pub root: RootAccess,
     pub magisk_version: Option<String>,
+    pub active_launcher: Option<String>,
+    pub active_ime: Option<String>,
+    pub foreground_app: Option<String>,
     pub memory: MemoryStats,
     pub storage: StorageStats,
     pub cpu: CpuStats,
@@ -139,6 +142,13 @@ pub struct AppInfo {
     pub doze_whitelisted: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BloatPackage {
+    pub package: String,
+    pub description: String,
+    pub enabled: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GfxStats {
     pub package: String,
@@ -170,7 +180,7 @@ pub struct DiagnosticReport {
     pub bottlenecks: Vec<Bottleneck>,
     pub top_processes: Vec<ProcessEntry>,
     pub media_apps: Vec<AppInfo>,
-    pub enabled_bloat: Vec<String>,
+    pub bloat_packages: Vec<BloatPackage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
